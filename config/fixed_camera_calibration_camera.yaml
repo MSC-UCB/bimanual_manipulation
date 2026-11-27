@@ -1,0 +1,8 @@
+# Separate calibration profile; existing cameras.yaml remains unchanged.
+fixed:
+  serial_no: "347322060270"
+  color_profile: "640x480x30"
+  depth_profile: "640x480x30"
+  enable_depth: false
+  enable_pointcloud: false
+  publish_tf: true

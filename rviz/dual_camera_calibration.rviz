@@ -1,0 +1,32 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: industrial_calibration/ExtrinsicHandEyeCalibration
+    Name: Capture both cameras (Trigger / Save)
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Fixed Frame: left_base_link
+    Frame Rate: 15
+  Displays:
+    - Class: rviz_default_plugins/Image
+      Name: Left camera (rectified)
+      Enabled: true
+      Topic:
+        Value: /dual_camera_calibration/left/image_rect
+        Reliability Policy: Reliable
+        Depth: 1
+    - Class: rviz_default_plugins/Image
+      Name: Right camera (rectified)
+      Enabled: true
+      Topic:
+        Value: /dual_camera_calibration/right/image_rect
+        Reliability Policy: Reliable
+        Depth: 1
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+  Enabled: true
