@@ -86,7 +86,7 @@ def capture(tmp_path, request):
         ],
     )
 
-    def lookup(base, mount, stamp):
+    def lookup(base, mount, stamp, timeout=None):
         assert base == ("test_base" if request.param == "wrist" else "left_base_link")
         assert mount in (
             ("test_left_mount", "test_right_mount")
@@ -214,7 +214,7 @@ def test_preflight_failure_never_collects_one_side(capture, monkeypatch, fault):
             info.header.stamp.nanosec += 1
         elif fault == "no_tf":
 
-            def missing(*args):
+            def missing(*args, **kwargs):
                 raise RuntimeError("missing TF")
 
             capture.buffer.lookup_transform = missing
@@ -329,6 +329,7 @@ def test_launch_starts_one_paired_owner_and_no_hardware_drivers(
             target_mount_frame="right_ee_mount",
             max_image_age=".5",
             max_pair_skew_s=".1",
+            tf_wait_timeout=".25",
             headless="true",
             **{
                 f"{s}_{key}": f"/custom/{s}/{key}"
@@ -357,3 +358,93 @@ def test_launch_starts_one_paired_owner_and_no_hardware_drivers(
     assert panel["target_mount_frame"] == (
         "test_base" if mode == "wrist" else "right_ee_mount"
     )
+
+
+@pytest.mark.parametrize("deliver_tf", [True, False])
+def test_trigger_waits_for_delayed_tf_and_preserves_image_time(capture, deliver_tf):
+    import time
+    from threading import Event
+
+    from rclpy.duration import Duration
+    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.time import Time
+    from tf2_ros import TransformBroadcaster
+
+    # Use real DDS TF reception and a real service callback, not the fixture lookup.
+    del capture.buffer.lookup_transform
+    lookup = capture.buffer.lookup_transform
+    entered = Event()
+
+    def observe_lookup(*args, **kwargs):
+        entered.set()
+        return lookup(*args, **kwargs)
+
+    capture.buffer.lookup_transform = observe_lookup
+    sender = rclpy.create_node("delayed_calibration_tf_test")
+    broadcaster = TransformBroadcaster(sender)
+    client = sender.create_client(Trigger, "/dual_camera_calibration/trigger")
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(capture)
+    executor.add_node(sender)
+
+    def until(predicate, timeout=3):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            assert time.monotonic() < deadline, "Timed out in delayed TF test"
+            executor.spin_once(timeout_sec=0.005)
+
+    try:
+        until(
+            lambda: (
+                client.service_is_ready()
+                and broadcaster.pub_tf.get_subscription_count() > 0
+            )
+        )
+        images = {side: feed(capture, side)[0] for side in ("left", "right")}
+        stamps = {
+            side: Time.from_msg(image.header.stamp).nanoseconds
+            for side, image in images.items()
+        }
+        origin = min(stamps.values()) - 20_000_000
+        end = max(stamps.values()) + 20_000_000
+        delayed = []
+        for geometry in capture.geometry.values():
+            pose = TransformStamped()
+            pose.header.frame_id = geometry["pose_parent_frame"]
+            pose.child_frame_id = geometry["pose_child_frame"]
+            pose.header.stamp = Time(nanoseconds=origin).to_msg()
+            pose.transform.rotation.w = 1.0
+            capture.buffer.set_transform(pose, "test")
+            pose = deepcopy(pose)
+            pose.header.stamp = Time(nanoseconds=end).to_msg()
+            pose.transform.translation.x = (end - origin) / 1e9
+            delayed.append(pose)
+        started = time.monotonic()
+        future = client.call_async(Trigger.Request())
+        until(entered.is_set)
+        # Publish only after capture has entered the otherwise-failing TF lookup.
+        if deliver_tf:
+            broadcaster.sendTransform(delayed)
+        until(future.done)
+        result = future.result()
+        assert result.success is deliver_tf, result.message
+        if deliver_tf:
+            for side in images:
+                row = capture.pairs[0]["cameras"][side]
+                assert row["image_stamp_ns"] == stamps[side]
+                assert row["T_base_mount"]["x"] == pytest.approx(
+                    (stamps[side] - origin) / 1e9
+                )
+                assert row["T_base_mount"]["x"] < (end - origin) / 1e9
+        else:
+            assert "extrapolation" in result.message
+            assert not capture.pairs
+            assert (
+                time.monotonic() - started
+                >= Duration(seconds=capture.settings["tf_wait_timeout"]).nanoseconds
+                / 1e9
+            )
+            assert not list(capture.root.glob("captures/*/*/saved"))
+    finally:
+        executor.shutdown()
+        sender.destroy_node()

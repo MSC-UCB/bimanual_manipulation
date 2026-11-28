@@ -19,7 +19,7 @@ import rclpy
 import yaml
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -64,7 +64,7 @@ def main():
         ],
     )
     node = rclpy.create_node("paired_calibration_synthetic_streams")
-    executor = SingleThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(capture)
     executor.add_node(node)
     tf = TransformBroadcaster(node)

@@ -2,7 +2,9 @@
 
 同一次 Trigger 保存左右影像與各自影像時間的機器人姿態，Save 輸出兩份官方
 求解器資料集。`mounting_mode:=wrist` 用於左右手腕相機；預設 `static` 保留
-原固定相機操作。此入口不啟動硬體 driver，也不發布機器人指令。
+原固定相機操作。預設沿用外部影像與機器人回授；新增 `start_crx:=true` 可在同一個
+launch 帶起現有雙臂 CRX 唯讀回授，`start_cameras:=true` 一起啟動兩台腕部相機。
+採集節點不發布機器人運動指令。
 
 | 模式 | 板子放置 | 左資料的 TF | 右資料的 TF | GUI Static camera |
 |---|---|---|---|---|
@@ -18,7 +20,8 @@
 `reference_frame` 必須不動，不需先精準量出板子在 base 中的位置。
 固定相機模式：固定兩台相機，板子剛性固定於指定末端。
 
-確認影像、CameraInfo 與機器人 TF 已啟動，左右 base 已連接校正好的 TF。
+兩台腕部相機可由 `start_cameras:=true` 啟動；機器人 TF 可由 `start_crx:=true`
+一起啟動，也可將相應旗標設為 false 沿用已運行的設備。左右 base 仍須使用已校正的 TF。
 使用量測過的板子 YAML；範例 `config/fixed_camera_charuco.yaml` 的尺寸不能直接
 視為現場板子尺寸。
 
@@ -39,13 +42,38 @@ export ROS_DOMAIN_ID=87
 
 ```bash
 ros2 launch bimanual_manipulation dual_camera_calibration.launch.py \
-  mounting_mode:=wrist \
+  mounting_mode:=wrist start_crx:=true start_cameras:=true \
+  camera_config:=/absolute/path/to/cameras.yaml \
   target_config:=/absolute/path/to/measured_charuco.yaml \
   save_path:="/home/hao-fang/hugs-workspace/outputs/wrist_camera_calibration_$(date +%Y%m%d_%H%M%S)" \
   reference_frame:=left_base_link \
   left_camera_mount_frame:=left_ee_mount \
   right_camera_mount_frame:=right_ee_mount
 ```
+
+`start_cameras:=true` 重用現有 `cameras.launch.py`，只啟動 `wrist_left` 和
+`wrist_right`，不啟動桌面相機。`camera_config` 指定左右序號及影像設定；省略時
+使用套件內 `config/cameras.yaml`。啟動任何子程序前先驗證兩個 role 的設定及
+RealSense 套件是否存在。若相機已啟動，使用 `start_cameras:=false`（預設）；
+相機啟動沒有額外的重複節點偵測。使用內建相機時沿用預設影像 topic。
+同一個 launch 管理相機、CRX、採集與 RViz；Ctrl+C 會一併停止由它啟動的程序。
+
+`start_crx:=true` 固定以 `mock:=false read_only:=true rviz:=false` 呼叫現有
+`dual_crx_control/dual_arm.launch.py`，同時取得兩臂關節回授、合併關節與全域 TF。
+CRX 子 launch 不啟動 forward position controller、interpolation node 或 Sharpa 手部 driver。
+如需更換控制器位址，可加 `left_robot_ip:=... right_robot_ip:=...`；未指定則沿用
+CRX launch 的現有預設，不另複製 IP 設定。
+
+若 CRX 或 bimanual TF 已啟動，改用 `start_crx:=false`（預設）沿用它們。
+啟動前會在目前 domain 做 2 秒圖節點查詢；發現已有 CRX／bimanual TF owner 時，
+拒絕建立第二組驅動並提示上述參數。這是啟動時的有界查詢，無法鎖住同時啟動的
+另一個 launch，也無法偵測不同 domain 的驅動。所有實際標定節點仍需相同 domain。
+
+唯讀模式仍會與 FANUC 控制器建立 Stream Motion 通訊（`motion_control=0`），
+不是零封包模式；示教器 jog 與回授是否可並行仍須現場確認。停止這個標定 launch
+也會停止由它啟動的 CRX 子程序；外部既有驅動不受其生命週期管理。
+TF 尚未就緒時 Trigger 仍會正常拒收，不會填入假姿態。影像和已量測標定板設定
+仍沿用原流程。
 
 `reference_frame` 是板子保持不動的參考框架；左右 `camera_mount_frame` 是各相機
 剛性固定的末端。這三個參數只用於 wrist 模式。原本的 `camera_mount_frame` 與
@@ -135,8 +163,10 @@ wrist 模式左右分別查詢與保存自己的末端 TF，不會共用右手�
 不會進入 pairs.json 或任何正式 export。下一次成功拍攝可以繼續。
 
 一次 Trigger 的回覆代表兩邊都持久保存完成，不是僅表示影像已發布。
-同一個單執行緒 ROS executor 負責左右訂閱、Trigger 和 Save，避免配對期間
-latest image 被覆換或多個採集／Save 同時修改 session。
+左右影像訂閱、Trigger 和 Save 共用互斥 callback group，避免配對期間
+latest image 被覆換或多個採集／Save 同時修改 session。executor 使用兩個 worker，
+讓 TF 的獨立 callback group 在採集等待期間仍可接收回授。每側最多等待
+`tf_wait_timeout` 秒（預設 0.25）取得原影像時間的 TF；超時仍拒收，不改用最新姿態。
 
 ## 求解
 
@@ -155,7 +185,8 @@ ros2 run industrial_calibration industrial_calibration_extrinsic_hand_eye_calibr
 求解結果為該側末端到相機 optical frame 的固定外參。板子位置由求解器一起估計。
 固定相機模式的初始猜測與原手眼流程相同。
 兩台各自求解；共用 Trigger 不代表同一組內參或同一個外參。
-RViz 面板在這個入口用於 Trigger／Save，求解請使用上述獨立 GUI 並明確選左右資料。
+RViz 面板也有單相機求解按鈕，但此入口的發布 frame 綁定左側；雙相機求解使用
+獨立 GUI，或下面的自動載入入口，避免把右側結果發布成左側 frame。
 本次只完成採集與輸出，未自動發布校正結果或改動下游抓取 pipeline。
 
 ## 實作邊界與驗證
@@ -211,3 +242,84 @@ ROS 測試 JSON 的 `rejected` 欄位值為 service 回覆的 `success`，因此
 本輪只跑上述相關測試，未重跑完整套件。測試使用合成影像與 TF，未啟動真實硬體，
 未執行實體外參求解或 GUI 點擊驗收。
 資料與紀錄：`/home/hao-fang/hugs-workspace/outputs/wrist_camera_capture_validation_20261127`。
+
+### 標定 launch 可選 CRX 唯讀回授（2026-11-27）
+
+新增 `start_crx` 與可選左右 IP 轉送；原單相機入口及未指定此旗標的雙相機入口
+不變。測試驗證預設不帶起 driver、明確帶起時固定真機唯讀參數、launch scope 隔離、
+已有節點時拒絕重複啟動，以及原 static/wrist 採集回歸。驗證不啟動真機驅動，
+ROS 測試使用隔離 domain；未宣稱實際 FANUC 連線或實體標定成功。
+
+本次結果：新增 launch 編排測試與原單／雙相機採集回歸合計 **50 passed**（3.11 s），
+使用 `ROS_DOMAIN_ID=198 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`。新增檔案與修改的
+launch 通過 Ruff、格式與 Python 編譯檢查。已安裝入口的 `--show-args` 可見新參數；
+安裝檔為 source symlink，不需重建。未啟動真機 driver，未重啟使用者運行中的採集程序。
+
+### 單一 launch 啟動相機、唯讀 CRX 與採集（2026-11-27）
+
+新增 `start_cameras` 與 `camera_config`，重用既有相機 launch 並固定只啟動兩個
+wrist role。相機設定及套件預檢先於 CRX bringup；未開啟旗標時沿用外部設備。
+已驗證角色與參數隔離、自訂設定轉送、重複序號阻止 CRX 啟動、合併採集／RViz
+組合及原採集回歸：55 passed in 3.12s（domain 198、localhost）。Ruff、Python
+編譯、diff 空白檢查與已安裝入口 `--show-args` 通過。未啟動實體設備。
+
+### CRX 啟動前查詢 context 修正（2026-11-27）
+
+現場首次啟動遇到 `NoneType ... context manager protocol`，原因是查詢使用私人
+rclpy Context，卻呼叫會建立預設 executor 的 `rclpy.spin_once`；預設 context
+沒有初始化。改用綁定私人 context 的 SingleThreadedExecutor，並在清理 node／
+context 前關閉 executor。修正前已於 domain 198 單獨執行查詢重現相同 traceback。
+新增全新 Python 子程序的實際 ROS 回歸，驗證預設 context 未初始化時連續查詢
+兩次皆可完成且清理正常。相關測試 56 passed in 7.47s，Ruff、編譯與空白檢查
+通過；未啟動相機或機器人 driver。安裝入口直接連至來源，不需重新建置。
+
+### 影像時間 TF 延遲拒收修正（2026-11-27）
+
+現場 static session 兩次拒收都是 future extrapolation，TF 分別落後影像約
+24 ms／7 ms；第二次兩側已通過板子檢查。新增每側 0.25 秒有界等待，並以
+雙 worker executor 讓 TF callback 在採集等待時持續接收；影像、Trigger、Save
+仍由同一互斥 callback group 序列化。查詢時間仍為各自影像時間，不回退到最新 TF。
+
+相關測試 60 passed in 8.14s（domain 198）；新增 static/wrist 的實際 service／TF
+回歸，在 Trigger 已進入 lookup 後才發布 TF，檢查插值姿態與原影像時間一致，
+缺 TF 時有界拒收且沒有單邊存檔。domain 199 的官方採集器 static 整合測試成功
+保存、驗證並輸出兩筆合成配對，八種拒收情境通過。Ruff 與 diff 空白檢查通過。
+未操作實體設備；執行中的舊節點須重新啟動才會載入修正。
+
+### 桌面固定雙相機：自動準備 app 輸入
+
+已 source ROS、官方 calibration workspace 與 ws_fanuc 後：
+
+```bash
+/usr/bin/python3 -m bimanual_manipulation.prepare_static_camera_calibration \
+  /absolute/path/to/static_fit_SESSION --solve
+```
+
+預設處理左右兩邊；`--side left` 或 `--side right` 可只開一邊。`--open` 取代
+`--solve` 時只載入設定與影像，使用者自行按 Run Calibration；不給兩旗標則只
+產生設定與 manifest，不開視窗。`--output` 必須是尚不存在的新目錄；未指定時
+在 session 下建立唯一的 `app_inputs_*`，每次輸出不覆寫之前結果。
+
+程式讀取最新完整 export 與 session 內的板子設定，驗證板子雜湊、各側設定及
+影像／姿態雜湊。使用已去畸變影像與保存的 K 做 ChArUco PnP，再用 OpenCV
+Shah robot/world hand-eye 初始化。其方程為
+`camera_T_board * board_T_tool = camera_T_base * base_T_tool`，將兩個解取反後
+作為官方 app 所需的 `base_T_camera`、`tool_T_board` 初始值。單軸轉動、少於
+三個姿態、影像偵測失敗或資料被修改時停止；不偷偷丟掉觀測。這只是初始估計，
+後續仍由未修改的官方 ROS-Industrial app 求解。此入口目前只支援 static 模式。
+
+輸出左右 `*_config.yaml`，包含內參、標定板、兩個初始姿態、Static camera 與
+官方預設 2 px homography threshold；`manifest.json` 保存來源、初始誤差及
+可直接執行的 app 命令。`--solve` 使用 app 原生三個位置參數自動載入、求解並
+保存 `left_result.yaml`／`right_result.yaml`，完成後 app 會詢問是否查看 GUI。
+查看結果時確認 `converged`；原生 app 寫出檔案本身不保證收斂。所有動作離線，
+不啟動硬體、不發布 TF、不套用抓取系統外參。獨立驗證姿態仍需另收。
+
+2026-11-27：使用 session `static_fit_20261127_183512` 的左右各 20 筆資料，
+初始重投影 RMS 分別 0.897／0.958 px。原生 app offscreen 驗證兩側皆
+`converged: true`，結果保存在該 session 的 `app_inputs_verified/`，檔名為
+`left_official_check.yaml`、`right_official_check.yaml`。這是訓練資料求解，
+未作獨立實體精度驗收。新增 5 項測試驗證方程方向、姿態序列化、缺乏多軸運動、
+少量觀測、板子設定被修改及錯誤模式等情境；5 passed。
+現場單指令腳本為該 session 下 `run_calibration.sh`，會自行 source 所需環境，
+啟動兩側 app 並將新結果存入新的 `app_inputs_*` 目錄。

@@ -20,6 +20,8 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from cv_bridge import CvBridge
+from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -197,6 +199,7 @@ class DualCameraCalibration(Node):
             "target_mount_frame": "right_ee_mount",
             "max_image_age": 0.5,
             "max_pair_skew_s": 0.1,
+            "tf_wait_timeout": 0.25,
         }
         for side in SIDES:
             defaults.update(
@@ -257,6 +260,8 @@ class DualCameraCalibration(Node):
             raise ValueError(
                 "Image age and pair skew must be finite positive seconds, at most 2"
             )
+        if not 0 < self.settings["tf_wait_timeout"] <= 2:
+            raise ValueError("tf_wait_timeout must be positive seconds, at most 2")
         for key in ("image_topic", "camera_info_topic", "camera_frame"):
             values = [self.settings[f"{side}_{key}"] for side in SIDES]
             if not all(values) or len(set(values)) != 2:
@@ -372,6 +377,7 @@ class DualCameraCalibration(Node):
                     self.geometry[side]["pose_parent_frame"],
                     self.geometry[side]["pose_child_frame"],
                     Time.from_msg(rect.header.stamp),
+                    timeout=Duration(seconds=self.settings["tf_wait_timeout"]),
                 )
                 prepared[side] = (rect, pose, signature)
                 record["cameras"][side] = {
@@ -457,13 +463,17 @@ class DualCameraCalibration(Node):
 def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
     node = None
+    executor = MultiThreadedExecutor(num_threads=2)
     try:
         node = DualCameraCalibration()
-        # One executor serializes capture/save with both subscription callbacks.
-        rclpy.spin(node)
+        # Images and services share the default mutually exclusive callback group.
+        # TF has its own reentrant group, so it can arrive during a capture wait.
+        executor.add_node(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         if node is not None:
             node.destroy_node()
         rclpy.try_shutdown()
