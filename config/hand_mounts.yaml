@@ -1,9 +1,9 @@
-# Mock preview placeholders. Measure each flange transform before using this
-# description for physical motion planning or collision decisions.
+# v2: both hands rotated 180 degrees about the CRX flange axis (ee_mount X).
+# Nominal mounts only. Verify each transform before physical planning or collision checks.
 left:
   xyz: [0.0, 0.0, 0.0]
-  rpy: [0.0, 1.570796, 0.0]
+  rpy: [3.141592653589793, -1.5707963267948966, 0.0]
 
 right:
   xyz: [0.0, 0.0, 0.0]
-  rpy: [3.14159265359, -1.57079665359, 0.0]
+  rpy: [0.0, 1.5707963267948966, 0.0]
